@@ -16,7 +16,7 @@
 #include <freertos/semphr.h>
 
 static const char GAMEPAD_NAME[] = "8BitDo Ultimate 2C Wireless";
-static const char GAMEPAD_MAC[] = "E4:17:D8:22:7F:80";
+static const char GAMEPAD_MAC[] = "E4:17:D8:22:7F:81";
 
 static const BLEUUID HID_SERVICE_UUID((uint16_t)0x1812);
 static const BLEUUID REPORT_CHAR_UUID((uint16_t)0x2A4D);

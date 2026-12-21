@@ -7,6 +7,7 @@
 
 #include <Arduino.h>
 #include "gamepad.h"
+#include "uart.h"
 
 static bool previous_ready = false;
 
@@ -16,6 +17,16 @@ static bool previous_ready = false;
 void setup()
 {
     Serial.begin(115200);
+
+    Serial.println("ESP Start.");
+
+    if (!uart_init()) {
+        Serial.println("UART module initialization failed.");
+
+        while (true) {
+            delay(1000);
+        }
+    }
 
     if (!gamepad_init())
     {
@@ -53,12 +64,11 @@ void loop()
 
     GamepadReport report;
 
-    if (gamepad_get_report(&report))
-    {
-        Serial.printf(
-            "Report ID: %u | Length: %u | Data: ",
-            report.id,
-            report.length);
+    if (gamepad_get_report(&report)) {
+        bool sent = uart_send(report.data);
+
+
+        Serial.print(sent ? "Frame accepted: " : "Frame discarded: ");
 
         for (uint8_t i = 0; i < report.length; i++)
         {
