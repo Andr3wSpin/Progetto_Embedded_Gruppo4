@@ -53,3 +53,23 @@ RemoteSystemsTempFiles/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# ==========================================
+# MATLAB / Simulink - Simulation caches
+# ==========================================
+/matlab/**/slprj/
+/matlab/**/*.slxc
+
+# ==========================================
+# Peer Monitor - Local SIL build outputs
+# ==========================================
+/matlab/Tests/PeerMonitor_sbs.mexw64
+/matlab/Tests/PeerMonitor_sbs.mexa64
+/matlab/Tests/PeerMonitor_ert_rtw/
+
+# ==========================================
+# MATLAB / Simulink - Autosave files
+# ==========================================
+/matlab/**/*.asv
+/matlab/**/*.slx.autosave
+/matlab/**/*.sldd.autosave
