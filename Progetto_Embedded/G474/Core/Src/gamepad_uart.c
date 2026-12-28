@@ -3,7 +3,7 @@
  * 
  * @brief Gamepad UART communication implementation
  * 
- * SPDX-License_Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "gamepad_uart.h"
@@ -24,8 +24,9 @@
 
 static uint8_t dma_buffer[DMA_BUFFER_SIZE];
 
-static uint16_t read_pos = 0;
+
 static volatile uint8_t rx_pending = 0;
+static volatile uint8_t error_pending = 0;
 
 static uint8_t window[FRAME_SIZE];
 static uint8_t window_size = 0;
@@ -33,14 +34,8 @@ static uint8_t window_size = 0;
 static uint8_t latest_payload[GAMEPAD_UART_PAYLOAD_SIZE];
 static uint8_t payload_available = 0;
 
-uint8_t gamepad_uart_init() {
-    read_pos = 0;
-    rx_pending = 0;
-    window_size = 0;
-    payload_available = 0;
-
-    return HAL_UARTEx_ReceiveToIdle_DMA(&huart4, dma_buffer, DMA_BUFFER_SIZE) == HAL_OK;
-}
+static volatile uint32_t produced_count = 0;
+static uint32_t consumed_count = 0;
 
 static void process_byte(uint8_t byte);
 
@@ -59,34 +54,72 @@ static uint16_t compute_crc(const uint8_t *data, uint8_t length);
  * 
  * @return 1 if the CRC is valid, 0 otherwise.
  */
-static uint8_t validate_crc() {
-    uint16_t received_crc = ((uint16_t)window[FRAME_SIZE - 2] << 8) | window[FRAME_SIZE - 1];
+static uint8_t validate_crc();
 
-    uint16_t computed_crc = compute_crc(&window[SOF_SIZE], GAMEPAD_UART_PAYLOAD_SIZE);
+/**
+ * @brief Restarts UART reception after a communication error.
+ *
+ * @return 1 if reception is successfully restarted, 0 otherwise.
+ */
+static uint8_t restart_reception();
 
-    return received_crc == computed_crc;
+/**
+* @brief Retrieves a consistent snapshot of the producer count.
+*
+* @return Total number of bytes received by DMA.
+*/
+static uint32_t get_produced_count();
+
+uint8_t gamepad_uart_init() {
+    rx_pending = 0;
+    error_pending = 0;
+
+    produced_count = 0;
+    consumed_count = 0;
+
+    window_size = 0;
+    payload_available = 0;
+
+    return HAL_UARTEx_ReceiveToIdle_DMA(&huart4, dma_buffer, DMA_BUFFER_SIZE) == HAL_OK;
 }
 
 void gamepad_uart_update() {
+    if (error_pending) {
+        payload_available = 0;
+
+        if (!restart_reception()) {
+            error_pending = 1;
+        }
+
+        return;
+    }
+
     if (!rx_pending) {
         return;
     }
 
     rx_pending = 0;
 
-    uint16_t write_pos = DMA_BUFFER_SIZE - __HAL_DMA_GET_COUNTER(huart4.hdmarx);
+    uint32_t produced_snapshot = get_produced_count();
 
-    write_pos %= DMA_BUFFER_SIZE;
+    if ((produced_snapshot - consumed_count) > DMA_BUFFER_SIZE) {
+        consumed_count = produced_snapshot;
+        window_size = 0;
+        payload_available = 0;
 
-    while (read_pos != write_pos) {
-        process_byte(dma_buffer[read_pos]);
+        return;
+    }
 
-        read_pos = (read_pos + 1) % DMA_BUFFER_SIZE;
+    while ((consumed_count != produced_snapshot) && (!error_pending)) {
+
+        process_byte(dma_buffer[consumed_count % DMA_BUFFER_SIZE]);
+
+        consumed_count++;
     }
 }
 
 uint8_t gamepad_uart_get_payload(uint8_t *payload) {
-    if ((payload == NULL) || (!payload_available)) {
+    if ((payload == NULL) || (!payload_available) || error_pending) {
         return 0;
     }
 
@@ -95,21 +128,6 @@ uint8_t gamepad_uart_get_payload(uint8_t *payload) {
     payload_available = 0;
 
     return 1;
-}
-
-/**
- * @brief Signals the availability of new UART data.
- * 
- * @param huart Pointer to the UART handle.
- * @param Size Position reached in the DMA buffer.
- */
-
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
-    (void)Size;
-
-    if (huart->Instance == UART4) {
-        rx_pending = 1;
-    }
 }
 
 static void process_byte(uint8_t byte) {
@@ -152,4 +170,70 @@ static uint16_t compute_crc(const uint8_t *data, uint8_t length) {
     }
 
     return crc;
+}
+
+static uint8_t validate_crc() {
+    uint16_t received_crc = ((uint16_t)window[FRAME_SIZE - 2] << 8) | window[FRAME_SIZE - 1];
+
+    uint16_t computed_crc = compute_crc(&window[SOF_SIZE], GAMEPAD_UART_PAYLOAD_SIZE);
+
+    return received_crc == computed_crc;
+}
+
+static uint8_t restart_reception() {
+    if (HAL_UART_AbortReceive(&huart4) != HAL_OK) {
+        return 0;
+    }
+
+    return gamepad_uart_init();
+}
+
+static uint32_t get_produced_count() {
+    uint32_t count;
+    uint32_t write_pos;
+
+    do {
+        count = produced_count;
+
+        write_pos = DMA_BUFFER_SIZE - __HAL_DMA_GET_COUNTER(huart4.hdmarx);
+    } while (count != produced_count);
+
+    return count + (write_pos + DMA_BUFFER_SIZE - (count % DMA_BUFFER_SIZE)) % DMA_BUFFER_SIZE;
+}
+
+/**
+ * @brief Signals the availability of new UART data.
+ *
+ * @param huart Pointer to the UART handle.
+ * @param Size Position reached in the DMA buffer.
+ */
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+    (void)Size;
+
+    if (huart->Instance == UART4) {
+        uint16_t write_pos = DMA_BUFFER_SIZE - __HAL_DMA_GET_COUNTER(huart->hdmarx);
+
+        write_pos %= DMA_BUFFER_SIZE;
+
+        uint16_t last_pos = produced_count % DMA_BUFFER_SIZE;
+
+        uint16_t received_bytes = (write_pos + DMA_BUFFER_SIZE - last_pos) % DMA_BUFFER_SIZE;
+
+        produced_count += received_bytes;
+
+        rx_pending = 1;
+    }
+}
+
+/**
+ * @brief Signals a UART communication error.
+ *
+ * @param huart Pointer to the UART handle
+ */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+    if (huart->Instance == UART4) {
+        error_pending = 1;
+    }
 }

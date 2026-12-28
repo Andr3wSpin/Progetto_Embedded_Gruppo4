@@ -26,7 +26,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "gamepad_uart.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -47,7 +47,7 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-
+uint8_t payload[GAMEPAD_UART_PAYLOAD_SIZE];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -91,10 +91,13 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_DMA_Init();
-  MX_ADC1_Init();
-  MX_TIM1_Init();
+  MX_LPUART1_UART_Init();
   MX_UART4_Init();
   /* USER CODE BEGIN 2 */
+  if (!gamepad_uart_init()) {
+    Error_Handler();
+  }
+
 
   /* USER CODE END 2 */
 
@@ -105,6 +108,11 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    gamepad_uart_update();
+
+    if (gamepad_uart_get_payload(payload)) {
+
+    }
   }
   /* USER CODE END 3 */
 }
