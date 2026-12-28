@@ -95,9 +95,17 @@
 #define ULTRASONIC_MINIMUM_TRIGGER_INTERVAL_MICROSECONDS   ((uint32_t)60000)
 #endif
 
-/* Oltre questo tempo dal trigger senza un impulso di eco completo: nessuna risposta */
+/* Oltre questo tempo dal trigger senza un impulso di eco completo: nessuna risposta.
+ * Deve superare l'impulso "nessun ostacolo" del modulo (57 ms misurati) e restare
+ * sotto i 65,5 ms, dove il contatore a 16 bit del timer ripartirebbe da zero. */
 #ifndef ULTRASONIC_ECHO_TIMEOUT_MICROSECONDS
-#define ULTRASONIC_ECHO_TIMEOUT_MICROSECONDS               ((uint32_t)50000)
+#define ULTRASONIC_ECHO_TIMEOUT_MICROSECONDS               ((uint32_t)65000)
+#endif
+
+/* Se un ECHO resta alto oltre questo tempo si considera bloccato: i sensori danno
+ * NO_ECHO finche' non torna basso, perche' con l'XOR falserebbe tutte le misure */
+#ifndef ULTRASONIC_ECHO_RELEASE_TIMEOUT_MICROSECONDS
+#define ULTRASONIC_ECHO_RELEASE_TIMEOUT_MICROSECONDS       ((uint32_t)250000)
 #endif
 
 /* Portata utile: sotto i 2 cm l'HC-SR04 non e' affidabile, oltre i 3 m la misura viene scartata */
@@ -107,8 +115,8 @@
 typedef enum {
     ULTRASONIC_MEASUREMENT_NOT_AVAILABLE = 0,   /* nessuna misura ancora completata */
     ULTRASONIC_MEASUREMENT_VALID,               /* distanza valida */
-    ULTRASONIC_MEASUREMENT_OUT_OF_RANGE,        /* eco ricevuto ma fuori portata (troppo vicino o nessun ostacolo) */
-    ULTRASONIC_MEASUREMENT_NO_ECHO              /* nessun impulso di eco: sensore scollegato o guasto */
+    ULTRASONIC_MEASUREMENT_OUT_OF_RANGE,        /* il sensore funziona ma non c'e' nulla in portata (nessun ostacolo, oppure sotto i 2 cm) */
+    ULTRASONIC_MEASUREMENT_NO_ECHO              /* nessuna misura affidabile: sensore scollegato o guasto. NON significa via libera */
 } ultrasonic_measurement_status_t;
 
 typedef struct {
@@ -143,7 +151,7 @@ HAL_StatusTypeDef ultrasonic_sensors_start(TIM_HandleTypeDef *timer,
  * dal sensore 0, dalle prossime chiamate di update. Ritorna subito.
  * HAL_OK se accettata, HAL_BUSY se una lettura e' gia' in corso,
  * HAL_ERROR se la libreria non e' stata avviata.
- * Durata tipica di una lettura: circa 130-170 ms (60 ms tra un trigger e l'altro).
+ * Durata tipica di una lettura: circa 130-190 ms (60 ms tra un trigger e l'altro).
  */
 HAL_StatusTypeDef ultrasonic_sensors_request_reading(void);
 
@@ -151,7 +159,8 @@ HAL_StatusTypeDef ultrasonic_sensors_request_reading(void);
 ultrasonic_reading_state_t ultrasonic_sensors_get_reading_state(void);
 
 /**
- * Fa avanzare la lettura in corso. Da chiamare spesso (ogni 1-5 ms): non attende mai.
+ * Fa avanzare la lettura in corso. Da chiamare ogni 1-5 ms: non attende mai.
+ * Con chiamate piu' rade "nessun ostacolo" puo' diventare NO_ECHO, mai una distanza falsa.
  * Il tempo trascorso dalla chiamata precedente viene misurato internamente
  * con il contatore di cicli del core (DWT).
  * Ritorna lo stato della lettura: quando torna IDLE i risultati sono pronti.

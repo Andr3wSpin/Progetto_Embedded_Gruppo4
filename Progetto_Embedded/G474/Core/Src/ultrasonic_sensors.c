@@ -5,7 +5,9 @@
  *  1. Si porta alto il pin TRIGGER per almeno 10 microsecondi.
  *  2. Il sensore emette un breve treno di ultrasuoni a 40 kHz.
  *  3. Il pin ECHO va alto e resta alto finche' l'eco non torna indietro
- *     (circa 38 ms se non trova nessun ostacolo).
+ *     Se non trova nessun ostacolo lo tiene alto per un tempo fisso, che
+ *     dipende dal modulo: circa 38 ms secondo il datasheet, 57 ms misurati
+ *     sui sensori di questo progetto.
  *  4. La durata dell'impulso ECHO e' il tempo di andata e ritorno del suono:
  *       distanza = durata * velocita' del suono / 2
  *
@@ -50,7 +52,7 @@
  *
  * CICLO DI UNA LETTURA (macchina a stati, un passo per update)
  *   IDLE --richiesta di lettura--> WAITING_INTERVAL, si parte dal sensore 0
- *   WAITING_INTERVAL --intervallo trascorso--> TRIGGER_HIGH (pin alto, catture azzerate)
+ *   WAITING_INTERVAL --intervallo trascorso ed ECHO basso--> TRIGGER_HIGH (pin alto, catture azzerate)
  *   TRIGGER_HIGH --update successivo--> WAITING_ECHO (pin basso)
  *   WAITING_ECHO --impulso completo o timeout--> risultato salvato, poi:
  *       se c'e' un altro sensore -> WAITING_INTERVAL con il sensore successivo
@@ -81,6 +83,7 @@ static ultrasonic_measurement_t   sensor_measurements[ULTRASONIC_SENSOR_COUNT];
 static uint8_t                    active_sensor_index;
 static measurement_phase_t        current_phase;
 static uint32_t                   time_since_last_trigger_microseconds;
+static uint8_t                    echo_line_still_high;   /* 1 = un impulso e' cominciato e non risulta ancora finito */
 static uint8_t                    library_started;
 
 /* Misura del tempo: ultimo valore letto del contatore di cicli e cicli
@@ -253,11 +256,34 @@ static void advance_to_next_sensor(void)
     current_phase = PHASE_WAITING_INTERVAL;
 }
 
-/* Fase finale: se l'impulso e' completo calcola la distanza, se e' passato
- * troppo tempo registra l'assenza di eco, altrimenti non fa nulla e riprova
+/* L'ECHO dell'ultimo sensore misurato e' tornato basso? Serve saperlo prima di
+ * un nuovo trigger: con l'XOR una linea rimasta alta capovolgerebbe il segnale
+ * del sensore successivo. Il fronte di discesa alza il flag CC2. */
+static uint8_t echo_line_is_low(void)
+{
+    if (echo_line_still_high != 0U && __HAL_TIM_GET_FLAG(echo_timer, TIM_FLAG_CC2) != 0U) {
+        echo_line_still_high = ((uint8_t)0);
+    }
+    return (echo_line_still_high == 0U) ? ((uint8_t)1) : ((uint8_t)0);
+}
+
+/* Fase finale: se e' passato troppo tempo registra l'assenza di eco, se
+ * l'impulso e' completo calcola la distanza, altrimenti non fa nulla e riprova
  * al prossimo update */
 static void check_echo(void)
 {
+    /* Il tempo massimo si controlla per primo: oltre i 65,5 ms il contatore a 16 bit
+     * del timer riparte da zero, e un impulso cosi' lungo darebbe una durata piccola,
+     * cioe' una distanza falsa ma credibile. Meglio scartarlo. */
+    if (time_since_last_trigger_microseconds >= ULTRASONIC_ECHO_TIMEOUT_MICROSECONDS) {
+        /* Impulso cominciato (CC1) ma non finito (CC2): la linea e' ancora alta */
+        echo_line_still_high = (__HAL_TIM_GET_FLAG(echo_timer, TIM_FLAG_CC1) != 0U &&
+                                __HAL_TIM_GET_FLAG(echo_timer, TIM_FLAG_CC2) == 0U) ? ((uint8_t)1) : ((uint8_t)0);
+        store_measurement(ULTRASONIC_MEASUREMENT_NO_ECHO, ((uint32_t)0), ((uint32_t)0));
+        advance_to_next_sensor();
+        return;
+    }
+
     if (echo_pulse_is_complete() != 0U) {
         /* Contatore a 1 MHz azzerato sul fronte di salita: CCR2 = durata in microsecondi.
          * Leggere CCR2 azzera anche il suo flag. */
@@ -271,13 +297,6 @@ static void check_echo(void)
         } else {
             store_measurement(ULTRASONIC_MEASUREMENT_VALID, distance_millimeters, echo_duration_microseconds);
         }
-        advance_to_next_sensor();
-        return;
-    }
-
-    /* Nessun impulso completo entro il tempo massimo: il sensore non ha risposto */
-    if (time_since_last_trigger_microseconds >= ULTRASONIC_ECHO_TIMEOUT_MICROSECONDS) {
-        store_measurement(ULTRASONIC_MEASUREMENT_NO_ECHO, ((uint32_t)0), ((uint32_t)0));
         advance_to_next_sensor();
     }
 }
@@ -314,6 +333,7 @@ HAL_StatusTypeDef ultrasonic_sensors_start(TIM_HandleTypeDef *timer,
     active_sensor_index = ((uint8_t)0);
     current_phase = PHASE_IDLE;
     time_since_last_trigger_microseconds = ULTRASONIC_MINIMUM_TRIGGER_INTERVAL_MICROSECONDS;
+    echo_line_still_high = ((uint8_t)0);
 
     /* Da qui parte il cronometro interno */
     start_elapsed_time_measurement();
@@ -371,21 +391,28 @@ ultrasonic_reading_state_t ultrasonic_sensors_update(void)
         /* Gli echi della misura precedente si sono spenti? Allora si avvia la
          * prossima: catture azzerate PRIMA di alzare il trigger, cosi' il timer
          * e' pronto anche se il sensore risponde subito */
-        if (time_since_last_trigger_microseconds >= ULTRASONIC_MINIMUM_TRIGGER_INTERVAL_MICROSECONDS) {
+        if (time_since_last_trigger_microseconds < ULTRASONIC_MINIMUM_TRIGGER_INTERVAL_MICROSECONDS) {
+            break;
+        }
+        if (echo_line_is_low() != 0U) {
             clear_echo_captures();
             HAL_GPIO_WritePin(trigger->port, trigger->pin, GPIO_PIN_SET);
-            time_since_last_trigger_microseconds = ((uint32_t)0);
             current_phase = PHASE_TRIGGER_HIGH;
+        } else if (time_since_last_trigger_microseconds >= ULTRASONIC_ECHO_RELEASE_TIMEOUT_MICROSECONDS) {
+            /* Una linea ECHO e' bloccata alta (guasto): nessuna misura sarebbe
+             * affidabile, quindi si segnala NO_ECHO invece di restare fermi */
+            store_measurement(ULTRASONIC_MEASUREMENT_NO_ECHO, ((uint32_t)0), ((uint32_t)0));
+            advance_to_next_sensor();
         }
         break;
 
     case PHASE_TRIGGER_HIGH:
         /* Il trigger e' rimasto alto per un intero intervallo tra due update,
          * ben piu' dei 10 microsecondi richiesti: lo si abbassa senza alcuna attesa.
-         * Poi si controlla subito l'eco, nel caso l'impulso sia gia' terminato. */
+         * Il sensore parte adesso, sul fronte di discesa: da qui si conta il tempo. */
         HAL_GPIO_WritePin(trigger->port, trigger->pin, GPIO_PIN_RESET);
+        time_since_last_trigger_microseconds = ((uint32_t)0);
         current_phase = PHASE_WAITING_ECHO;
-        check_echo();
         break;
 
     case PHASE_WAITING_ECHO:
