@@ -1,7 +1,7 @@
 /**
  * @file gamepad_uart.c
  * 
- * @brief Gamepad UART communication implementation
+ * @brief Gamepad UART communication implementation.
  * 
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -20,7 +20,8 @@
 #define CRC_POLYNOMIAL    0x1021U
 #define CRC_INITIAL_VALUE 0xFFFFU
 
-#define FRAME_SIZE (SOF_SIZE + GAMEPAD_UART_PAYLOAD_SIZE + CRC_SIZE)
+#define FRAME_BODY_SIZE (GAMEPAD_UART_PAYLOAD_SIZE + CRC_SIZE)
+#define FRAME_SIZE      (SOF_SIZE + FRAME_BODY_SIZE)
 
 static uint8_t dma_buffer[DMA_BUFFER_SIZE];
 
@@ -28,16 +29,13 @@ static uint8_t dma_buffer[DMA_BUFFER_SIZE];
 static volatile uint8_t rx_pending = 0;
 static volatile uint8_t error_pending = 0;
 
-static uint8_t window[FRAME_SIZE];
-static uint8_t window_size = 0;
+static uint8_t frame_body[FRAME_BODY_SIZE];
 
 static uint8_t latest_payload[GAMEPAD_UART_PAYLOAD_SIZE];
 static uint8_t payload_available = 0;
 
 static volatile uint32_t produced_count = 0;
 static uint32_t consumed_count = 0;
-
-static void process_byte(uint8_t byte);
 
 /**
  * @brief Computes the CRC-16/CCITT-FALSE checksum.
@@ -50,7 +48,7 @@ static void process_byte(uint8_t byte);
 static uint16_t compute_crc(const uint8_t *data, uint8_t length);
 
 /**
- * @brief Validates the CRC of candidate frame.
+ * @brief Validates the CRC of the candidate frame.
  * 
  * @return 1 if the CRC is valid, 0 otherwise.
  */
@@ -70,6 +68,13 @@ static uint8_t restart_reception();
 */
 static uint32_t get_produced_count();
 
+/**
+ * @brief Discards pending UART data and invalidates the unread payload.
+ * 
+ * @param producer_count Current producer count.
+ */
+static void discard_pending_data(uint32_t producer_count);
+
 uint8_t gamepad_uart_init() {
     rx_pending = 0;
     error_pending = 0;
@@ -77,7 +82,6 @@ uint8_t gamepad_uart_init() {
     produced_count = 0;
     consumed_count = 0;
 
-    window_size = 0;
     payload_available = 0;
 
     return HAL_UARTEx_ReceiveToIdle_DMA(&huart4, dma_buffer, DMA_BUFFER_SIZE) == HAL_OK;
@@ -102,19 +106,71 @@ void gamepad_uart_update() {
 
     uint32_t produced_snapshot = get_produced_count();
 
-    if ((produced_snapshot - consumed_count) > DMA_BUFFER_SIZE) {
-        consumed_count = produced_snapshot;
-        window_size = 0;
+    if (error_pending) {
         payload_available = 0;
 
         return;
     }
 
+    if ((produced_snapshot - consumed_count) >= DMA_BUFFER_SIZE) {
+        discard_pending_data(produced_snapshot);
+
+        return;
+    }
+
+    const volatile uint8_t *buffer = dma_buffer;
+
     while ((consumed_count != produced_snapshot) && (!error_pending)) {
+        uint32_t available = produced_snapshot - consumed_count;
+        uint32_t advance = 0;
 
-        process_byte(dma_buffer[consumed_count % DMA_BUFFER_SIZE]);
+        /* Search for the start of frame */
+        if (buffer[consumed_count % DMA_BUFFER_SIZE] != SOF_1) {
+            advance = 1;
+        } else if (available < SOF_SIZE) {
+            break;
+        } else if (buffer[(consumed_count + 1) % DMA_BUFFER_SIZE] != SOF_2) {
+            advance = 1;
+        } else if (available < FRAME_SIZE) {
+            break;
+        } else {
+            /* Copy the payload and CRC into the private buffer */
+            for (uint32_t i = 0; i < FRAME_BODY_SIZE; i++) {
+                frame_body[i] = buffer[(consumed_count + SOF_SIZE + i) % DMA_BUFFER_SIZE];
+            }
+        }
 
-        consumed_count++;
+        /* Check whether the acquired data has been overwritten */
+        uint32_t current_producer = get_produced_count();
+
+        if (error_pending) {
+            payload_available = 0;
+
+            return;
+        }
+
+        if ((current_producer - consumed_count) >= DMA_BUFFER_SIZE){
+            discard_pending_data(current_producer);
+
+            return;
+        }
+
+        if (advance == 0) {
+            if (validate_crc()) {
+                memcpy(latest_payload, frame_body, GAMEPAD_UART_PAYLOAD_SIZE);
+
+                payload_available = 1;
+                advance = FRAME_SIZE;
+            } else {
+                advance = 1;
+            }
+        }
+
+        consumed_count += advance;
+    }
+
+    if (error_pending) {
+        payload_available = 0;
     }
 }
 
@@ -128,30 +184,6 @@ uint8_t gamepad_uart_get_payload(uint8_t *payload) {
     payload_available = 0;
 
     return 1;
-}
-
-static void process_byte(uint8_t byte) {
-    window[window_size++] = byte;
-
-    if (window_size < FRAME_SIZE) {
-        return;
-    }
-
-    if ((window[0] == SOF_1) && (window[1] == SOF_2)) {
-        if (validate_crc()) {
-            memcpy(latest_payload, &window[SOF_SIZE], GAMEPAD_UART_PAYLOAD_SIZE);
-
-            payload_available = 1;
-
-            window_size = 0;
-
-            return;
-        }
-    }
-
-    memmove(window, &window[1], FRAME_SIZE - 1);
-
-    window_size--;
 }
 
 static uint16_t compute_crc(const uint8_t *data, uint8_t length) {
@@ -173,9 +205,9 @@ static uint16_t compute_crc(const uint8_t *data, uint8_t length) {
 }
 
 static uint8_t validate_crc() {
-    uint16_t received_crc = ((uint16_t)window[FRAME_SIZE - 2] << 8) | window[FRAME_SIZE - 1];
+    uint16_t received_crc = ((uint16_t)frame_body[GAMEPAD_UART_PAYLOAD_SIZE] << 8) | frame_body[GAMEPAD_UART_PAYLOAD_SIZE + 1];
 
-    uint16_t computed_crc = compute_crc(&window[SOF_SIZE], GAMEPAD_UART_PAYLOAD_SIZE);
+    uint16_t computed_crc = compute_crc(frame_body, GAMEPAD_UART_PAYLOAD_SIZE);
 
     return received_crc == computed_crc;
 }
@@ -199,6 +231,11 @@ static uint32_t get_produced_count() {
     } while (count != produced_count);
 
     return count + (write_pos + DMA_BUFFER_SIZE - (count % DMA_BUFFER_SIZE)) % DMA_BUFFER_SIZE;
+}
+
+static void discard_pending_data(uint32_t producer_count) {
+    consumed_count = producer_count;
+    payload_available = 0;
 }
 
 /**

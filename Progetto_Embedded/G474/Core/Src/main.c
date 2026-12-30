@@ -91,7 +91,6 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_DMA_Init();
-  MX_LPUART1_UART_Init();
   MX_UART4_Init();
   /* USER CODE BEGIN 2 */
   if (!gamepad_uart_init()) {
